@@ -1,0 +1,37 @@
+drill_driver_node:
+  ros__parameters:
+    can_interface: "can0"
+    action_timeout_sec: 5.0
+    cmd_period_ms: 50
+    bus_watchdog_ms: 500
+    manual_timeout_ms: 200
+    log_file_path: "/tmp/drill_driver.log"
+
+drill_teleop_node:
+  ros__parameters:
+    # Mapowanie przycisków pada (układ XInput / sensor_msgs/msg/Joy)
+    btn_spindle_toggle: 0      # A: włączenie/wyłączenie wrzeciona
+    btn_spindle_reverse: 1     # B: zmiana kierunku obrotów wrzeciona
+    btn_cancel_action: 2       # X: anulowanie bieżącej akcji (CANCEL -> IDLE)
+    btn_auto_drill: 3          # Y: start sekwencji automatycznej AUTO_DRILL
+    btn_module_down: 4         # LB: posuw modułu w dół
+    btn_module_up: 5           # RB: posuw modułu w górę
+    btn_estop_release: 6       # Back: zwolnienie blokady ESTOP
+    btn_estop_trigger: 7       # Start: zatrzymanie awaryjne GLOBAL_ESTOP
+
+    # Mapowanie osi analogowych / D-Pad
+    axis_spindle_rpm: 1        # Lewy drążek pion: płynna regulacja obrotów
+    axis_module_feed: 4        # Prawy drążek pion: posuw modułu Z2
+    axis_drill_feed: 7         # D-Pad pion: posuw osi wiertła Z1
+
+    # Parametry ruchu ręcznego i sekwencji automatycznej
+    default_manual_rpm: 120
+    max_manual_rpm: 200
+    max_drill_feed_mm_s: 20
+    max_module_feed_mm_s: 20
+    auto_drill_rpm: 120
+    auto_drill_feed_mm_s: 15
+    auto_drill_module_feed_mm_s: 0
+    auto_drill_timeout_sec: 45.0
+    deadzone: 0.1
+    publish_rate_hz: 20.0

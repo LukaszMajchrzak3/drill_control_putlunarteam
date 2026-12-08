@@ -1,0 +1,22 @@
+# Goal
+uint8 command
+int16 target_rpm
+int16 target_feed_mm_s
+int16 target_module_feed_mm_s
+float32 timeout_sec
+---
+# Result
+bool success
+uint8 final_status
+string status_text
+uint8 error_code
+float32 final_depth_m
+float32 sample_weight_g
+---
+# Feedback
+uint8 status
+string status_text
+uint8 seq_id
+float32 current_depth_m
+uint16 current_ma
+uint8 limit_switches

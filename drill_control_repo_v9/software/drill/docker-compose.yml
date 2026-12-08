@@ -1,0 +1,22 @@
+services:
+  ctr_drill:
+    build:
+      context: ..
+      dockerfile: drill/Dockerfile
+      args:
+        ROS_DISTRO: humble
+    image: drill_driver:humble
+    container_name: ctr_drill
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - CAN_INTERFACE=${CAN_INTERFACE:-can0}
+      - LOG_FILE_PATH=${LOG_FILE_PATH:-/tmp/drill_driver.log}
+    volumes:
+      - /tmp:/tmp
+    command: >
+      ros2 launch drill_control drill_bringup.launch.py
+      can_interface:=${CAN_INTERFACE:-can0}
+      log_file_path:=${LOG_FILE_PATH:-/tmp/drill_driver.log}
+      monorepo_remaps:=true
