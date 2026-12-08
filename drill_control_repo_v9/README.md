@@ -1,88 +1,114 @@
-# Sterownik Modułu Wiertła i Wagi (`drill_control`)
+# Sterownik Modułu Wiertła i Wagi (`ctr_drill` / `drill_control`)
 
-Pakiet ROS 2 Humble realizujący wysokopoziomową komunikację oraz nadzór bezpieczeństwa między komputerem pokładowym łazika a mikrokontrolerem **STM32L432KCUx (Nucleo-L432KC)** za pośrednictwem magistrali **SocketCAN** (kontrakt binarny `ICD_DRILL v1.0`).
+Skonteneryzowany podsystem **ROS 2 Humble** realizujący komunikację oraz nadzór bezpieczeństwa między komputerem pokładowym łazika a mikrokontrolerem **STM32L432KCUx (Nucleo-L432KC)** za pośrednictwem magistrali **SocketCAN** (specyfikacja `ICD_DRILL v1.0`).
 
-## 1. Architektura i kontrakty komunikacyjne
+---
 
-* **Magistrala CAN:** Classic CAN 2.0A (11-bit Standard ID), prędkość **500 kbps**, kolejność bajtów **Little-Endian**.
-* **Ramki CAN (`drill_protocol.hpp`):**
-  * `0x001` (`GLOBAL_ESTOP`, PC $\rightarrow$ ALL, DLC 1): `B0=0x01` zatrzymanie awaryjne, `B0=0x00` zwolnienie blokady.
-  * `0x201` (`DRILL_CMD`, PC $\rightarrow$ STM32, DLC 8): komenda (`0`=IDLE, `1`=MANUAL, `2`=AUTO_DRILL, `3`=RETRACT, `4`=RESET_ERROR), `seq_id`, obroty wrzeciona (`int16` RPM), posuw osi wiertła $Z_1$ (`int16` mm/s) oraz posuw modułu $Z_2$ (`int16` mm/s).
-  * `0x210` (`DRILL_STATUS`, STM32 $\rightarrow$ PC, DLC 8): stan maszyny (`0`=IDLE, `1`=IN_PROGRESS, `2`=DONE, `3`=ERROR), kod błędu (`0`=OK, `1`=TIMEOUT, `2`=OVERCURRENT, `3`=STALL, `4`=LIMIT_HIT, `5`=ESTOP), krańcówki, `seq_id`, głębokość (`int16` mm) oraz prąd silnika (`uint16` mA).
-  * `0x211` (`PAYLOAD_SENSORS`, STM32 $\rightarrow$ PC, DLC 6): masa próbki z tensometru HX711 (`float32` g) oraz temperatura silnika (`int16` $0.1\,^\circ\text{C}$).
-* **Interfejs ROS 2:**
-  * **Akcja:** `/drill/execute` (`DrillExecute.action`) — obsługa sekwencji z feedbackiem i konfigurowalnym timeoutem.
-  * **Publikowane topiki:** `/drill/state` (`diagnostic_msgs/DiagnosticStatus`), `/drill/depth` (`std_msgs/Float32` \[m\]), `/weight` (`std_msgs/Float32` \[g\]).
-  * **Subskrybowane topiki:** `/estop_lock` (`std_msgs/Bool`), `/drill/cmd_manual` (`geometry_msgs/Twist`).
-* **Mechanizmy bezpieczeństwa (Watchdogi):**
-  * Okres wysyłania ramek sterujących `0x201`: **50 ms** (podtrzymanie watchdoga sprzętowego MCU ustawionego na **500 ms**).
-  * Detekcja ciszy na magistrali (`bus_watchdog_ms`): **500 ms** (zdarzenie `BUS_TIMEOUT`).
-  * Wygaśnięcie sterowania ręcznego (`manual_timeout_ms`): **200 ms** po zaniku komunikatów z pada.
+## 1. Architektura i konteneryzacja
 
-## 2. Konfiguracja interfejsu fizycznego `can0` na hoście
+* **Środowisko uruchomieniowe:** Docker (`ros:humble-ros-base`) uruchamiany przez `docker compose` w trybie `network_mode: host` (bezpośredni dostęp do interfejsu SocketCAN jądra Linux oraz natywna komunikacja DDS bez flagi `--privileged`).
+* **Pakiety wewnątrz obrazu (`Dockerfile`):**
+  * `ambition_interfaces` — definicja akcji `DrillExecute.action`.
+  * `drill_control` — węzeł sterownika `drill_driver_node` oraz opcjonalny węzeł teleoperacji `drill_teleop_node`.
+* **Trwałość logów:** katalog `/tmp` kontenera jest zamontowany do `/tmp` hosta, dzięki czemu plik zdarzeń `/tmp/drill_driver.log` jest dostępny bezpośrednio w systemie bazowym łazika.
 
-Przed uruchomieniem węzłów ROS 2 należy podnieść fizyczny interfejs SocketCAN w systemie Linux z przepływnością **500 kbps** i automatycznym wznawianiem po błędach magistrali:
+---
 
-```bash
-sudo ip link set can0 down
-sudo ip link set can0 type can bitrate 500000 restart-ms 100
-sudo ip link set can0 up
-```
+## 2. Specyfikacja protokołu CAN (`ICD_DRILL v1.0` / `drill_protocol.hpp`)
 
-Sprawdzenie stanu kontrolera CAN:
+* **Warstwa fizyczna i łącza:** Classic CAN 2.0A (**11-bit Standard ID**), przepływność **500 kbps**, kolejność bajtów **Little-Endian**, terminacja $120\ \Omega$ na obu końcach magistrali.
 
-```bash
-ip -details link show can0
-```
+| CAN ID | Nazwa ramki | Kierunek | DLC | Mapowanie bajtów (Little-Endian) |
+| :--- | :--- | :--- | :---: | :--- |
+| `0x001` | `GLOBAL_ESTOP` | PC $\rightarrow$ ALL | `1` | `B0`: `0x01` = aktywacja zatrzymania awaryjnego (`ESTOP`), `0x00` = zwolnienie blokady |
+| `0x201` | `DRILL_CMD` | PC $\rightarrow$ STM32 | `8` | `B0`: komenda (`0`=`IDLE`, `1`=`MANUAL`, `2`=`AUTO_DRILL`, `3`=`RETRACT`, `4`=`RESET_ERROR`)<br>`B1`: `seq_id` (`uint8`, licznik `1..250`)<br>`B2–B3`: `target_rpm` (`int16`, obroty wrzeciona \[RPM\])<br>`B4–B5`: `target_feed_mm_s` (`int16`, posuw osi wiertła $Z_1$ \[mm/s\])<br>`B6–B7`: `target_module_feed_mm_s` (`int16`, posuw całego modułu $Z_2$ \[mm/s\]) |
+| `0x210` | `DRILL_STATUS` | STM32 $\rightarrow$ PC | `8` | `B0`: stan (`0`=`IDLE`, `1`=`IN_PROGRESS`, `2`=`DONE`, `3`=`ERROR`)<br>`B1`: `error_code` (`0`=`OK`, `1`=`TIMEOUT`, `2`=`OVERCURRENT`, `3`=`STALL`, `4`=`LIMIT_HIT`, `5`=`ESTOP`)<br>`B2`: `limit_switches` (`uint8`, maska bitowa krańcówek)<br>`B3`: `seq_id` (`uint8`, potwierdzany identyfikator żądania)<br>`B4–B5`: `depth_mm` (`int16`, głębokość odwiertu \[mm\])<br>`B6–B7`: `current_ma` (`uint16`, prąd silnika \[mA\]) |
+| `0x211` | `PAYLOAD_SENSORS` | STM32 $\rightarrow$ PC | `6` | `B0–B3`: `sample_weight_g` (`float32` IEEE-754, masa próbki z HX711 \[g\])<br>`B4–B5`: `motor_temp_deci_c` (`int16`, temperatura silnika \[$0.1\,^\circ\text{C}$\]) |
 
-> **Weryfikacja:** Interfejs musi posiadać flagę `UP` oraz stan `can state ERROR-ACTIVE` (a nie `STOPPED` lub `BUS-OFF`). Na obu końcach magistrali (`CAN_H` / `CAN_L`) muszą znajdować się rezystory terminujące $120\ \Omega$.
+### Nadzór czasowy (Watchdogi)
+* **Cykl sterowania PC $\rightarrow$ STM32 (`cmd_period_ms`):** `50 ms` — ciągłe podtrzymanie watchdoga sprzętowego MCU (`500 ms`).
+* **Watchdog magistrali STM32 $\rightarrow$ PC (`bus_watchdog_ms`):** `500 ms` — brak ramek `0x210`/`0x211` rejestruje zdarzenie `BUS_TIMEOUT`.
+* **Deadman sterowania ręcznego (`manual_timeout_ms`):** `200 ms` — zanik wiadomości na `/drill/cmd_manual` wymusza powrót do `IDLE`.
 
-## 3. Kompilacja pakietu `drill_control` w ROS 2 Humble
+---
 
-W katalogu przestrzeni roboczej (np. `~/ros2_ws`) zbuduj pakiet `drill_control`:
+## 3. Interfejs ROS 2 (`drill_bringup.launch.py`)
 
-```bash
-cd ~/ros2_ws
-source /opt/ros/humble/setup.bash
-colcon build --packages-select drill_control --symlink-install
-source install/setup.bash
-```
+* **Serwer akcji:** `/drill/execute` (`ambition_interfaces/action/DrillExecute`) — obsługa sekwencji z feedbackiem (`status`, `seq_id`, `current_depth_m`, `current_ma`, `limit_switches`) oraz konfigurowalnym timeoutem.
+* **Publikowane topiki:**
+  * `/drill/state` (`diagnostic_msgs/msg/DiagnosticStatus`) — stan maszyny, kod błędu, prąd, krańcówki, głębokość i masa próbki.
+  * `/drill/depth` (`std_msgs/msg/Float32`) — aktualna głębokość odwiertu przeliczona na metry (`depth_mm / 1000.0`).
+  * `/weight` (`std_msgs/msg/Float32`) — odczyt masy próbki w gramach (przy `monorepo_remaps:=false`: `/drill/weight`).
+* **Subskrybowane topiki:**
+  * `/estop_lock` (`std_msgs/msg/Bool`) — blokada bezpieczeństwa (`true` wysyła `0x001#01` i przerywa akcje; przy `monorepo_remaps:=false`: `/estop`).
+  * `/drill/cmd_manual` (`geometry_msgs/msg/Twist`) — sterowanie ręczne (`angular.z` = RPM, `linear.x` = posuw $Z_1$ \[mm/s\], `linear.z` = posuw modułu $Z_2$ \[mm/s\]).
 
-*(Jeśli budujesz cały workspace z katalogu repozytorium `software/`, możesz też użyć `colcon build --packages-up-to drill_control --symlink-install`, co automatycznie rozwiąże zależności wewnątrz workspace'u).*
+---
 
-## 4. Uruchomienie na komputerze pokładowym łazika
+## 4. Uruchomienie na komputerze pokładowym łazika (Docker)
 
-### Tryb produkcyjny (pad podpięty do stacji operatora)
-
-Domyślna konfiguracja korzysta z interfejsu `can0`:
+### Krok 1: Konfiguracja fizycznego interfejsu `can0` na hoście
+Kontener używa sieci hosta (`network_mode: host`), dlatego interfejs SocketCAN należy podnieść w systemie operacyjnym łazika przed startem kontenera:
 
 ```bash
-ros2 launch drill_control drill_bringup.launch.py
+cd software/drill
+./scripts/setup_can.sh can0 500000
 ```
 
-### Tryb z lokalnym padem na komputerze łazika
+> **Weryfikacja:** Polecenie `ip -details link show can0` powinno pokazać flagę `UP` oraz stan kontrolera `ERROR-ACTIVE`.
 
-Jeśli kontroler gry (`joy_node`) jest podłączony bezpośrednio do komputera pokładowego, uruchom dodatkowo węzeł `drill_teleop_node`:
+### Krok 2: Budowa obrazu i uruchomienie kontenera `ctr_drill`
+Z katalogu `software/drill` (lub bezpośrednio z `software/`):
 
 ```bash
-ros2 launch drill_control drill_bringup.launch.py enable_teleop:=true
+docker compose up -d --build
 ```
 
-### Parametry uruchomieniowe (`drill_bringup.launch.py`)
+Domyślne zmienne środowiskowe w `docker-compose.yml` (możesz je nadpisać przed wywołaniem `docker compose up`):
+* `CAN_INTERFACE=can0`
+* `ACTION_TIMEOUT_SEC=5.0`
+* `LOG_FILE_PATH=/tmp/drill_driver.log`
+* `ROS_DOMAIN_ID=0`
 
-| Parametr | Domyślna wartość | Opis |
-| :--- | :--- | :--- |
-| `can_interface` | `can0` | Nazwa interfejsu SocketCAN (`can0` lub `vcan0`) |
-| `action_timeout_sec` | `5.0` | Domyślny limit czasu wykonania akcji `/drill/execute` \[s\] |
-| `cmd_period_ms` | `50` | Okres cyklicznego nadawania ramki `0x201` \[ms\] |
-| `bus_watchdog_ms` | `500` | Próg zgłoszenia ciszy od STM32 (`BUS_TIMEOUT`) \[ms\] |
-| `manual_timeout_ms` | `200` | Czas zaniku komend `/drill/cmd_manual` do powrotu w `IDLE` \[ms\] |
-| `log_file_path` | `/tmp/drill_driver.log` | Ścieżka pliku logów zdarzeń `[YYYY-MM-DD HH:MM:SS.mmm] [EVENT]` |
-| `enable_teleop` | `false` | Uruchamia lokalny węzeł teleoperacji `drill_teleop_node` |
+Przykład uruchomienia z innym identyfikatorem domeny ROS 2:
+```bash
+ROS_DOMAIN_ID=42 docker compose up -d
+```
+
+### Krok 3: Weryfikacja działania i wymiany ramek CAN
+Podgląd logów kontenera oraz pliku zdarzeń na hoście:
+```bash
+docker logs -f ctr_drill
+tail -f /tmp/drill_driver.log
+```
+
+Podgląd surowego ruchu na magistrali `can0` (powinny pojawiać się ramki `201#...` co `50 ms` oraz `210#...` i `211#...` z STM32):
+```bash
+candump can0
+```
+
+### Krok 4: Zdalne wyzwolenie testowej akcji (z kontenera lub stacji operatora)
+Zwolnienie blokady `/estop_lock` i wywołanie bezpiecznego powrotu wiertła (`RETRACT`, `command: 3`):
+```bash
+docker exec -it ctr_drill bash -c "source /opt/ros/humble/setup.bash && source /ros2_ws/install/setup.bash && \
+  ros2 topic pub --once /estop_lock std_msgs/msg/Bool '{data: false}' && \
+  ros2 action send_goal /drill/execute ambition_interfaces/action/DrillExecute \
+  '{command: 3, target_rpm: 0, target_feed_mm_s: -15, target_module_feed_mm_s: 0, timeout_sec: 5.0}' --feedback"
+```
+
+---
 
 ## 5. Sterowanie ręczne z pada (`drill_teleop_node`)
 
-Mapowanie wejść kontrolera (`sensor_msgs/msg/Joy`, układ XInput) zdefiniowane w `config/drill_config.yaml`:
+Węzeł `drill_teleop_node` domyślnie uruchamia się na stacji operatora (parametr `enable_teleop` w `drill_bringup.launch.py` ma wartość `false`). Jeśli pad (`joy_node`) jest wpięty bezpośrednio do komputera łazika, można uruchomić kontener z teleoperacją:
+
+```bash
+docker compose run --rm --name ctr_drill ctr_drill \
+  bash -c "source /opt/ros/humble/setup.bash && source /ros2_ws/install/setup.bash && \
+  ros2 launch drill_control drill_bringup.launch.py can_interface:=can0 enable_teleop:=true"
+```
+
+Mapowanie kontrolera (`sensor_msgs/msg/Joy`, układ XInput z `config/drill_config.yaml`):
 
 | Kontrolka pada | Indeks (`Joy`) | Akcja / Sygnał | Interfejs ROS 2 |
 | :--- | :--- | :--- | :--- |
@@ -93,34 +119,18 @@ Mapowanie wejść kontrolera (`sensor_msgs/msg/Joy`, układ XInput) zdefiniowane
 | **LB / RB** | `buttons[4]` / `buttons[5]` | Ciągły posuw modułu $Z_2$ w dół / w górę (przy przytrzymaniu) | `/drill/cmd_manual` |
 | **Back** | `buttons[6]` | Zwolnienie blokady bezpieczeństwa (`ESTOP_RELEASE`) | `/estop_lock` (`false`) |
 | **Start** | `buttons[7]` | Zatrzymanie awaryjne (`GLOBAL_ESTOP`, `0x001#01`) | `/estop_lock` (`true`) |
-| **Lewy drążek (pion)** | `axes[1]` | Płynna regulacja prędkości obrotowej wrzeciona (`rpm`) | `/drill/cmd_manual` |
+| **Lewy drążek (pion)** | `axes[1]` | Płynna regulacja obrotów wrzeciona (`rpm`) | `/drill/cmd_manual` |
 | **Prawy drążek (pion)** | `axes[4]` | Płynne sterowanie posuwem modułu $Z_2$ | `/drill/cmd_manual` |
 | **D-Pad (pion)** | `axes[7]` | Sterowanie posuwem osi wiertła $Z_1$ | `/drill/cmd_manual` |
 
-## 6. Weryfikacja komunikacji CAN i testy odbiorowe
+---
 
-### Podgląd ruchu na fizycznej magistrali `can0`
+## 6. Testy odbiorowe DoD na wirtualnym interfejsie `vcan0`
 
-W osobnym terminalu sprawdź dwukierunkową wymianę ramek oraz status diagnostyczny węzła:
-
-```bash
-candump can0
-ros2 topic echo /drill/state
-```
-
-### Ręczne zwolnienie blokady E-Stop i test powrotu (`RETRACT`)
+Skrypt `scripts/run_tests.sh` buduje obraz Dockera i uruchamia 8 testów automatycznych (`run_dod_tests.py` + `virtual_stm32.py`) weryfikujących pełny cykl wiercenia (`DONE`), obsługę błędu `OVERCURRENT`, ciszę na magistrali (`BUS_TIMEOUT` `500 ms`), zatrzask `ESTOP`, `CANCEL`, `MANUAL` oraz format pliku logów:
 
 ```bash
-ros2 topic pub --once /estop_lock std_msgs/msg/Bool "{data: false}"
-ros2 action send_goal /drill/execute drill_control/action/DrillExecute \
-  "{command: 3, target_rpm: 0, target_feed_mm_s: -15, target_module_feed_mm_s: 0, timeout_sec: 5.0}" --feedback
-```
-
-### Automatyczne testy odbiorowe (DoD) na wirtualnym `vcan0`
-
-Przed podłączeniem docelowego sprzętu można zweryfikować kompletną maszynę stanów (cykl `DONE`, błąd `OVERCURRENT`, watchdog `500 ms`, `ESTOP`, `CANCEL`, `MANUAL`) bez mikrokontrolera STM32:
-
-```bash
+cd software/drill
 ./scripts/setup_can.sh vcan0
 ./scripts/run_tests.sh vcan0 --docker
 ```
