@@ -1,0 +1,27 @@
+services:
+  drill_driver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ROS_DISTRO: humble
+    image: drill_driver:humble
+    container_name: drill_driver
+    init: true
+    stop_signal: SIGINT
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - CAN_INTERFACE=${CAN_INTERFACE:-can0}
+      - ACTION_TIMEOUT_SEC=${ACTION_TIMEOUT_SEC:-30.0}
+      - LOG_FILE_PATH=${LOG_FILE_PATH:-/tmp/drill_driver.log}
+      - MONOREPO_REMAPS=${MONOREPO_REMAPS:-false}
+    volumes:
+      - /tmp:/tmp
+    command: >
+      ros2 launch drill_control drill_bringup.launch.py
+      can_interface:=${CAN_INTERFACE:-can0}
+      action_timeout_sec:=${ACTION_TIMEOUT_SEC:-30.0}
+      log_file_path:=${LOG_FILE_PATH:-/tmp/drill_driver.log}
+      monorepo_remaps:=${MONOREPO_REMAPS:-false}

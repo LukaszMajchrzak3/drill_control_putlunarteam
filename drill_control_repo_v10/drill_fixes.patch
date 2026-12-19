@@ -1,0 +1,163 @@
+--- a/software/drill/docker-compose.yml
++++ b/software/drill/docker-compose.yml
+@@ -1,7 +1,5 @@
+ services:
+   drill_driver:
+-  init: true
+-  stop_signal: SIGINT
+     build:
+       context: .
+       dockerfile: Dockerfile
+@@ -9,6 +7,8 @@
+         ROS_DISTRO: humble
+     image: drill_driver:humble
+     container_name: drill_driver
++    init: true
++    stop_signal: SIGINT
+     network_mode: host
+     restart: unless-stopped
+     environment:
+--- a/software/drill/Dockerfile
++++ b/software/drill/Dockerfile
+@@ -13,7 +13,9 @@
+     can-utils \
+     iproute2 \
+     python3-yaml \
++    python3-colcon-common-extensions \
+     ros-${ROS_DISTRO}-action-msgs \
++    ros-${ROS_DISTRO}-ament-cmake-gtest \
+     ros-${ROS_DISTRO}-diagnostic-msgs \
+     ros-${ROS_DISTRO}-geometry-msgs \
+     ros-${ROS_DISTRO}-sensor-msgs \
+--- a/software/drill/scripts/run_dod_tests.py
++++ b/software/drill/scripts/run_dod_tests.py
+@@ -159,27 +159,49 @@
+         return self.wait_for_future(send_future, 3.0, f"akceptacja celu cmd={cmd}")
+ 
+ 
+-def _terminate_proc_group(proc, name: str):
+-    if proc is None:
++def _new_stderr_log(prefix: str):
++    """Plik na stderr procesu potomnego.
++
++    Stderr zapisujemy na dysk, a nie do subprocess.PIPE: pipe był czytany dopiero po
++    zakończeniu testów, więc po zapełnieniu bufora (64 KiB) proces mógł się zablokować
++    w trakcie testu i objawiałby się fałszywymi timeoutami.
++    """
++    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".log")
++    return os.fdopen(fd, "wb"), path
++
++
++def _read_tail(path: str, max_bytes: int = 4000) -> str:
++    try:
++        with open(path, "rb") as f:
++            f.seek(0, os.SEEK_END)
++            f.seek(max(0, f.tell() - max_bytes))
++            return f.read().decode("utf-8", errors="replace").strip()
++    except OSError:
++        return ""
++
++
++def _print_stderr_tail(name: str, path: str) -> None:
++    text = _read_tail(path)
++    if text:
++        print(f"[{name} stderr: {path}]\n{text}", file=sys.stderr)
++
++
++def _terminate_proc_group(proc) -> None:
++    """Kończy proces wraz z jego grupą: SIGINT, po 5 s SIGKILL."""
++    if proc is None or proc.poll() is not None:
+         return
+-    if proc.poll() is None:
++    try:
++        os.killpg(os.getpgid(proc.pid), signal.SIGINT)
++    except ProcessLookupError:
++        pass
++    try:
++        proc.wait(timeout=5)
++    except subprocess.TimeoutExpired:
+         try:
+-            os.killpg(os.getpgid(proc.pid), signal.SIGINT)
++            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+         except ProcessLookupError:
+             pass
+-        try:
+-            proc.wait(timeout=5)
+-        except subprocess.TimeoutExpired:
+-            try:
+-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+-            except ProcessLookupError:
+-                pass
+-            proc.wait(timeout=5)
+-    if proc.stderr is not None:
+-        err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+-        proc.stderr.close()
+-        if err_text and name == "sim_proc":
+-            print(f"[{name} stderr]\n{err_text}", file=sys.stderr)
++        proc.wait(timeout=5)
+ 
+ 
+ def main():
+@@ -197,6 +219,9 @@
+     os.close(fd_ctrl)
+     write_mode_atomic(ctrl_path, "NORMAL")
+ 
++    sim_err_fh, sim_err_path = _new_stderr_log("drill_sim_stderr_")
++    driver_err_fh, driver_err_path = _new_stderr_log("drill_driver_stderr_")
++
+     sniffer = None
+     sim_proc = None
+     driver_proc = None
+@@ -211,7 +236,7 @@
+         sim_proc = subprocess.Popen(
+             [sys.executable, sim_script, "--interface", args.interface, "--control-file", ctrl_path],
+             stdout=subprocess.DEVNULL,
+-            stderr=subprocess.PIPE,
++            stderr=sim_err_fh,
+             start_new_session=True,
+         )
+ 
+@@ -227,7 +252,7 @@
+                 "-p", f"log_file_path:={log_path}",
+             ],
+             stdout=subprocess.DEVNULL,
+-            stderr=subprocess.PIPE,
++            stderr=driver_err_fh,
+             start_new_session=True,
+         )
+ 
+@@ -237,11 +262,15 @@
+ 
+         node.spin_for(0.65)
+         if sim_proc.poll() is not None:
+-            err_out = sim_proc.stderr.read().decode("utf-8", errors="replace")
+-            raise AssertionError(f"virtual_stm32.py zakonczyl sie przedwczesnie (rc={sim_proc.returncode}): {err_out}")
++            raise AssertionError(
++                f"virtual_stm32.py zakonczyl sie przedwczesnie (rc={sim_proc.returncode}): "
++                f"{_read_tail(sim_err_path)}"
++            )
+         if driver_proc.poll() is not None:
+-            err_out = driver_proc.stderr.read().decode("utf-8", errors="replace")
+-            raise AssertionError(f"drill_driver_node zakonczyl sie przedwczesnie (rc={driver_proc.returncode}): {err_out}")
++            raise AssertionError(
++                f"drill_driver_node zakonczyl sie przedwczesnie (rc={driver_proc.returncode}): "
++                f"{_read_tail(driver_err_path)}"
++            )
+ 
+         # Test 1: Normalny cykl AUTO_DRILL (IN_PROGRESS -> DONE) + komplet telemetrii ICD + seq_id
+         t1_start = time.monotonic()
+@@ -408,8 +437,12 @@
+             node.destroy_node()
+         if rclpy_started:
+             rclpy.shutdown()
+-        _terminate_proc_group(driver_proc, "driver_proc")
+-        _terminate_proc_group(sim_proc, "sim_proc")
++        _terminate_proc_group(driver_proc)
++        _terminate_proc_group(sim_proc)
++        sim_err_fh.close()
++        driver_err_fh.close()
++        _print_stderr_tail("sim_proc", sim_err_path)
++        _print_stderr_tail("driver_proc", driver_err_path)
+         if os.path.exists(ctrl_path):
+             os.remove(ctrl_path)
+ 
